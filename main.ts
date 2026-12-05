@@ -281,10 +281,16 @@ function toFacelets(c: Cubie): string {
 
 // ---- combined phase-1 pruning tables (built once at startup) ----
 // Single-coordinate distances are weak (max 6-7), so the phase-1 search
-// explores far too much. The FULL (slice, twist) table (11880 x 2187) gives a
-// much stronger admissible heuristic; the (slice-combination, flip) table
-// covers the flip side. The full table costs ~10 s to BFS-build but makes the
-// search far more effective.
+// explores far too much. The (slice-combination, twist) table (495 x 2187)
+// and the (slice-combination, flip) table (495 x 2048) give a much stronger
+// admissible heuristic for reaching G1. NOTE: G1 means twist=0, flip=0 and
+// the slice EDGES in the slice — i.e. the slice COMBINATION is 0, the slice
+// permutation may be anything (slice coordinate < 24). A full (slice,twist)
+// table (11880 x 2187) measures the distance to slice=0 (permutation also
+// solved), which is NOT G1: it overestimates the distance to G1, so it
+// pruned valid paths, and a G1 test `slice === 0` missed every G1 state
+// whose slice permutation was not yet solved. The combination tables fix
+// both, and they build far faster.
 const sliceCombMove = new Uint16Array(495 * 18);
 for (let c = 0; c < 495; c++) {
   for (let m = 0; m < 18; m++) {
@@ -310,7 +316,7 @@ function bfsPrune2(coordMoveA: Uint16Array, sizeA: number, coordMoveB: Uint16Arr
   }
   return dist;
 }
-const stPruneFull = bfsPrune2(sliceMove, 11880, twistMove, 2187);
+const scTwistPrune = bfsPrune2(sliceCombMove, 495, twistMove, 2187);
 const sfPrune = bfsPrune2(sliceCombMove, 495, flipMove, 2048);
 
 // ---- combined phase-2 pruning tables (built once at startup) ----
@@ -346,12 +352,12 @@ function h2Of(cp: number, ep8: number, ep4: number): number {
   return m;
 }
 
-// Phase-1 heuristic: max of the FULL (slice,twist) table and the
+// Phase-1 heuristic: max of the (slice-combination,twist) table and the
 // (slice-combination,flip) table (each is a lower bound on the moves still
-// needed to reach G1).
+// needed to reach G1, where G1 is twist=0, flip=0, slice-combination=0).
 function h1Of(twist: number, flip: number, slice: number): number {
   const sc = (slice / 24) | 0;
-  const a = stPruneFull[slice * 2187 + twist];
+  const a = scTwistPrune[sc * 2187 + twist];
   const b = sfPrune[sc * 2048 + flip];
   return a > b ? a : b;
 }
@@ -372,15 +378,23 @@ let nodesUsed = 0;
 let searchCutOff = false;
 let p2Cache = new Map<number, { best: number; maxLimit: number; path: number[] }>();
 let initCube: Cubie | null = null;
-// Phase-1 transposition table: maps a (twist, flip, slice, prevFace) state to the
-// shallowest depth at which it was expanded in the current round. Reaching the
-// same state again at an equal or greater depth re-explores a subtree that is
-// contained in the one already searched, so it is pruned. Cleared each round
-// (a fixed maxDepth makes the depth comparison valid within a round).
-let p1Seen = new Map<number, number>();
-function p1Key(twist: number, flip: number, slice: number, prevFace: number): number {
-  return (((twist * 2048 + flip) * 11880 + slice) * 7 + (prevFace + 1));
-}
+// Two-stage search. Stage 1 (seed): the first solution with total <= SEED_MAX
+// (22), smallest phase-1 depth first, using a fast fixed-order search that
+// runs phase 2 only at exactly depth d1. This captures solutions that need a
+// deep phase 1 (d1 up to SEED_MAX_D1) which the branch-and-bound (MAX_D1=12)
+// cannot reach — the house baseline wins exactly those cubes (e.g. d1=14,
+// d2=8). The seed stops the moment a solution is found, so it is cheap; it
+// only sets the starting bound, stage 2 then improves on it. Stage 2 is the
+// branch-and-bound below.
+// NOTE: there is deliberately NO phase-1 transposition table. An earlier
+// version keyed one on (twist, flip, slice, prevFace) only; all G1 states
+// share one key per prevFace, so after the first G1 state per prevFace was
+// visited every other G1 state was pruned before phase 2 ran on it, and the
+// solver missed the G1 states with short phase-2 solutions.
+const SEED_MAX = 22;
+const SEED_MAX_D1 = 16;
+let seedMode = false;
+let seedFound = false;
 
 function phase2Coords(path: number[]): [number, number, number] {
   const cp = initCube!.cp.slice(); const co = initCube!.co.slice();
@@ -392,6 +406,7 @@ function phase2Coords(path: number[]): [number, number, number] {
 let p2FoundPath: number[] | null = null;
 function phase2DFS(cp: number, ep8: number, ep4: number, depth: number, limit: number, path: number[], prevFace: number): boolean {
   if (searchCutOff) return false;
+  if (seedMode && seedFound) return false;
   nodesUsed++;
   if (nodesUsed > NODE_BUDGET) { searchCutOff = true; return false; }
   const h = h2Of(cp, ep8, ep4);
@@ -431,7 +446,7 @@ function phase2(cp: number, ep8: number, ep4: number, depth1: number, path1: num
   const cached = p2Cache.get(key);
   if (cached) {
     if (cached.best < 99) {
-      if (depth1 + cached.best < bestLen) { bestLen = depth1 + cached.best; bestPath = path1.concat(cached.path); }
+      if (depth1 + cached.best < bestLen) { bestLen = depth1 + cached.best; bestPath = path1.concat(cached.path); if (seedMode) seedFound = true; }
       return;
     }
     if (cached.maxLimit >= limit) return;
@@ -447,32 +462,61 @@ function phase2(cp: number, ep8: number, ep4: number, depth1: number, path1: num
   }
   if (foundPath) {
     p2Cache.set(key, { best: foundLen, maxLimit: foundLen, path: foundPath });
-    if (depth1 + foundLen < bestLen) { bestLen = depth1 + foundLen; bestPath = path1.concat(foundPath); }
+    if (depth1 + foundLen < bestLen) { bestLen = depth1 + foundLen; bestPath = path1.concat(foundPath); if (seedMode) seedFound = true; }
   } else if (!searchCutOff) {
     p2Cache.set(key, { best: 99, maxLimit: limit, path: [] });
   }
 }
 
+// Seed phase-1 (the baseline's structure): phase 2 is run ONLY when the
+// search reaches exactly depth d1 in G1, and only when the last move is not
+// itself a phase-2 move (otherwise the cube was already in G1 at depth d1-1,
+// so the same total is reachable from there). Fixed move order, no per-node
+// sort: this is what makes a deep-d1 search fast enough to afford.
+const P2MOVE_SET = new Set([0, 1, 2, 4, 7, 9, 10, 11, 13, 16]);
+function seedPhase1(twist: number, flip: number, slice: number, depth: number, togo: number, path: number[], prevFace: number): void {
+  if (searchCutOff) return;
+  if (seedFound) return;
+  nodesUsed++;
+  if (nodesUsed > NODE_BUDGET) { searchCutOff = true; return; }
+  if (h1Of(twist, flip, slice) > togo) return;
+  if (togo === 0) {
+    if (twist === 0 && flip === 0 && slice < 24 && (depth === 0 || !P2MOVE_SET.has(path[depth - 1]))) {
+      const [cp, ep8, ep4] = phase2Coords(path);
+      phase2(cp, ep8, ep4, depth, path, prevFace);
+    }
+    return;
+  }
+  for (let m = 0; m < 18; m++) {
+    const f = (m / 3) | 0;
+    if (f === prevFace) continue;
+    if (isOpposite(f, prevFace) && f < prevFace) continue;
+    path.push(m);
+    seedPhase1(twistMove[twist * 18 + m], flipMove[flip * 18 + m], sliceMove[slice * 18 + m], depth + 1, togo - 1, path, f);
+    path.pop();
+    if (searchCutOff) return;
+    if (seedFound) return;
+  }
+}
+
 function phase1DFS(twist: number, flip: number, slice: number, depth: number, maxDepth: number, path: number[], prevFace: number): void {
   if (searchCutOff) return;
+  if (seedMode && seedFound) return;
   nodesUsed++;
   if (nodesUsed > NODE_BUDGET) { searchCutOff = true; return; }
   const h = h1Of(twist, flip, slice);
   if (depth + h > maxDepth) return;
   if (depth + h >= bestLen) return;
-  // Transposition prune: same state (incl. previous face) reached before at a
-  // shallower-or-equal depth in this round explores a superset subtree.
-  const key = p1Key(twist, flip, slice, prevFace);
-  const seenDepth = p1Seen.get(key);
-  if (seenDepth !== undefined && seenDepth <= depth) return;
-  p1Seen.set(key, depth);
   // Run phase 2 at every G1 node (not only at the depth limit): a G1 state
   // reached early can still yield the best total, and the search now has
-  // budget to spare. The p2Cache keeps repeat states cheap.
-  if (twist === 0 && flip === 0 && slice === 0) {
+  // budget to spare. The p2Cache keeps repeat states cheap. G1 is twist=0,
+  // flip=0 and slice-combination=0, i.e. slice coordinate < 24 (the slice
+  // permutation may be anything).
+  if (twist === 0 && flip === 0 && slice < 24) {
     const [cp, ep8, ep4] = phase2Coords(path);
     phase2(cp, ep8, ep4, depth, path, prevFace);
     if (searchCutOff) return;
+    if (seedMode && seedFound) return;
   }
   if (depth >= maxDepth) return;
   // Order candidate moves by increasing resulting heuristic (best-first).
@@ -496,6 +540,7 @@ function phase1DFS(twist: number, flip: number, slice: number, depth: number, ma
     phase1DFS(twistMove[twist * 18 + m], flipMove[flip * 18 + m], sliceMove[slice * 18 + m], depth + 1, maxDepth, path, f);
     path.pop();
     if (searchCutOff) return;
+    if (seedMode && seedFound) return;
   }
 }
 
@@ -511,18 +556,31 @@ function solveCube(facelets: string): number[] | null {
   const e40 = ep4Index(cube.ep);
   // Solved only when ALL six coordinates are 0 (being in G1 alone is not solved).
   if (tw === 0 && fl === 0 && sl === 0 && cp0 === 0 && e80 === 0 && e40 === 0) return [];
-  bestLen = 31;
+  const h0 = h1Of(tw, fl, sl);
+  p2Cache = new Map();
+  // Stage 1 (seed): first solution with total <= SEED_MAX (22), smallest d1
+  // first. This captures solutions that need a deep phase 1 (d1 up to
+  // SEED_MAX_D1) which the branch-and-bound (MAX_D1=12) cannot reach. The
+  // seed stops the moment a solution is found, so it is cheap; it only sets
+  // the starting bound, stage 2 then improves on it.
+  bestLen = SEED_MAX + 1;
   bestPath = [];
   nodesUsed = 0;
   searchCutOff = false;
-  p2Cache = new Map();
-  // Iterative deepening DFS on the phase-1 depth (with the full (slice,twist)
-  // heuristic and the transposition table, this explores far more effectively
-  // than the beam search, which prunes good paths by phase-1 h alone).
-  const h0 = h1Of(tw, fl, sl);
+  seedMode = true; seedFound = false;
+  for (let d1 = h0; d1 <= SEED_MAX_D1 && !seedFound; d1++) {
+    if (searchCutOff) break;
+    seedPhase1(tw, fl, sl, 0, d1, [], -1);
+  }
+  seedMode = false;
+  // Stage 2 (improve): branch-and-bound over d1 <= MAX_D1, starting from the
+  // seed's bound. If the seed found nothing, start from the loose bound 31.
+  if (!seedFound) { bestLen = 31; bestPath = []; }
+  nodesUsed = 0;
+  searchCutOff = false;
+  // Iterative deepening DFS on the phase-1 depth.
   for (let d1limit = h0; d1limit <= MAX_D1; d1limit++) {
     if (searchCutOff) break;
-    p1Seen = new Map();
     phase1DFS(tw, fl, sl, 0, d1limit, [], -1);
   }
   if (bestPath.length === 0) return null;
